@@ -122,5 +122,20 @@ pub fn main() {
     write!(mf, "{}", phf_map.build()).unwrap();
     mf.write_all(b"\n}\n").unwrap();
 
+    // Utilities built into the sibling multicall binary, `<name>-extra`, when
+    // the multicall binary is split by native-library dependencies (see
+    // MULTICALL_SPLIT in GNUmakefile). `coreutils <util>` forwards these to it.
+    println!("cargo:rerun-if-env-changed=UUTILS_SPLIT_SIBLING_UTILS");
+    let sibling_utils: Vec<String> = env::var("UUTILS_SPLIT_SIBLING_UTILS")
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    writeln!(
+        mf,
+        "\n#[allow(dead_code)]\nconst SIBLING_UTILS: &[&str] = &{sibling_utils:?};"
+    )
+    .unwrap();
+
     mf.flush().unwrap();
 }

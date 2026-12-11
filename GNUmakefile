@@ -133,6 +133,28 @@ ifeq (${MULTICALL}, y)
 INSTALLEES  := ${INSTALLEES} coreutils
 endif
 
+# With MULTICALL_SPLIT=y (and MULTICALL=y), the utilities that can need
+# OpenSSL or libsystemd go in a second multicall binary, coreutils-extra, so
+# that the others don't load those libraries on every exec. This must be a
+# separate cargo build: features are unified within a build, so building
+# both sets together would link the libraries into both binaries.
+#
+# Pass the features for those utilities (e.g., "openssl feat_systemd_logind")
+# in EXTRA_FEATURES, not CARGOFLAGS, which applies to both builds.
+# `coreutils md5sum` keeps working: it forwards to coreutils-extra.
+SPLIT_EXTRA_UTILS := cksum md5sum sha1sum sha224sum sha256sum sha384sum sha512sum pinky uptime users who
+EXTRA_FEATURES ?=
+ifeq (${MULTICALL}${MULTICALL_SPLIT}, yy)
+CORE_EXES   := $(filter-out $(SPLIT_EXTRA_UTILS),$(EXES))
+EXTRA_EXES  := $(filter $(SPLIT_EXTRA_UTILS),$(EXES))
+else
+CORE_EXES   := $(EXES)
+EXTRA_EXES  :=
+endif
+EXTRA_TARGET_DIR := $(or $(CARGO_TARGET_DIR),$(BASEDIR)/target)/split-extra
+# feat_external_libstdbuf enables stdbuf, which belongs in the core binary
+EXTRA_CARGOFLAGS := $(subst --features feat_external_libstdbuf,,$(CARGOFLAGS))
+
 all: build
 
 build-pkgs:
@@ -145,10 +167,16 @@ endif
 endif
 
 build-coreutils:
-	${CARGO} build ${CARGOFLAGS} --features "${EXES} $(BUILD_SPEC_FEATURE)" ${PROFILE_CMD} --no-default-features
+	UUTILS_SPLIT_SIBLING_UTILS="$(EXTRA_EXES)" ${CARGO} build ${CARGOFLAGS} --features "${CORE_EXES} $(BUILD_SPEC_FEATURE)" ${PROFILE_CMD} --no-default-features
+
+build-coreutils-extra:
+ifneq ($(EXTRA_EXES),)
+	CARGO_TARGET_DIR="$(EXTRA_TARGET_DIR)" ${CARGO} build ${EXTRA_CARGOFLAGS} --features "$(EXTRA_EXES) $(EXTRA_FEATURES)" ${PROFILE_CMD} --no-default-features
+	$(INSTALL) -m 755 "$(EXTRA_TARGET_DIR)/$(CARGO_BUILD_TARGET)/$(PROFILE)/coreutils" "$(BUILDDIR)/coreutils-extra"
+endif
 
 ifeq (${MULTICALL}, y)
-build: build-coreutils locales
+build: build-coreutils build-coreutils-extra locales
 else
 build: build-pkgs locales
 endif
@@ -312,8 +340,11 @@ endif
 endif
 ifeq (${MULTICALL}, y)
 	$(INSTALL) -m 755 $(BUILDDIR)/coreutils $(INSTALLDIR_BIN)/$(PROG_PREFIX)coreutils
+ifneq ($(EXTRA_EXES),)
+	$(INSTALL) -m 755 $(BUILDDIR)/coreutils-extra $(INSTALLDIR_BIN)/$(PROG_PREFIX)coreutils-extra
+endif
 	$(foreach prog, $(filter-out coreutils, $(INSTALLEES)), \
-		cd $(INSTALLDIR_BIN) && $(LN) $(PROG_PREFIX)coreutils $(PROG_PREFIX)$(prog) $(newline) \
+		cd $(INSTALLDIR_BIN) && $(LN) $(PROG_PREFIX)coreutils$(if $(filter $(prog),$(EXTRA_EXES)),-extra) $(PROG_PREFIX)$(prog) $(newline) \
 	)
 	$(if $(findstring test,$(INSTALLEES)), cd $(INSTALLDIR_BIN) && $(LN) $(PROG_PREFIX)coreutils $(PROG_PREFIX)[)
 else
@@ -329,7 +360,7 @@ ifeq (,$(findstring windows,$(OS)))
 	-rm -d $(DESTDIR)$(LIBSTDBUF_DIR) 2>/dev/null || true
 endif
 ifeq (${MULTICALL}, y)
-	rm -f $(addprefix $(INSTALLDIR_BIN)/,$(PROG_PREFIX)coreutils)
+	rm -f $(addprefix $(INSTALLDIR_BIN)/,$(PROG_PREFIX)coreutils $(PROG_PREFIX)coreutils-extra)
 endif
 	rm -f $(addprefix $(INSTALLDIR_BIN)/$(PROG_PREFIX),$(PROGS))
 	rm -f $(INSTALLDIR_BIN)/$(PROG_PREFIX)[

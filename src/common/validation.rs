@@ -152,9 +152,34 @@ pub fn name(binary_path: &Path) -> Option<&str> {
     binary_path.file_stem()?.to_str()
 }
 
+/// Suffix of the sibling multicall binary that holds the utilities needing
+/// optional native libraries, when the multicall binary is split (see
+/// `MULTICALL_SPLIT` in `GNUmakefile`).
+pub const SPLIT_SIBLING_SUFFIX: &str = "-extra";
+
+/// Whether `name` is the name of a multicall binary (e.g., `coreutils`,
+/// `uu-coreutils`, or the split sibling `coreutils-extra`), which takes the
+/// utility to run as its first argument.
+pub fn is_multicall_name(name: &str) -> bool {
+    name.strip_suffix(SPLIT_SIBLING_SUFFIX)
+        .unwrap_or(name)
+        .ends_with("utils")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_is_multicall_name() {
+        assert!(is_multicall_name("coreutils"));
+        assert!(is_multicall_name("uu-coreutils"));
+        assert!(is_multicall_name("coreutils-extra"));
+        assert!(is_multicall_name("uu-coreutils-extra"));
+        assert!(!is_multicall_name("md5sum"));
+        assert!(!is_multicall_name("extra"));
+        assert!(!is_multicall_name("-extra"));
+    }
 
     #[test]
     fn test_get_canonical_util_name() {
