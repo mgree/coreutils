@@ -63,19 +63,64 @@ pub const DEFAULT_LOCALE: &str = "en-US";
 
 // Include embedded locale files as fallback
 include!(concat!(env!("OUT_DIR"), "/embedded_locales.rs"));
+// SPIKE: English messages compiled into a `match` per component
+include!(concat!(env!("OUT_DIR"), "/embedded_messages.rs"));
+
+/// SPIKE: look `id` up in the compiled English tables, in the order the
+/// bundles override each other: utility, then `checksum_common`, then uucore.
+/// Plain text is returned as is; only a message with placeables is parsed.
+fn format_embedded_en(util: &str, id: &str, args: Option<&FluentArgs>) -> Option<String> {
+    let msg = embedded_en_message(util, id)
+        .or_else(|| {
+            util.ends_with("sum")
+                .then(|| embedded_en_message("checksum_common", id))
+                .flatten()
+        })
+        .or_else(|| embedded_en_message("uucore", id))?;
+    match msg {
+        EnMsg::Plain(text) => Some(text.to_string()),
+        EnMsg::Fluent(src) => {
+            let resource = FluentResource::try_new(src.to_string()).ok()?;
+            let mut bundle: FluentBundle<FluentResource> = FluentBundle::new(vec![
+                LanguageIdentifier::from_str(DEFAULT_LOCALE).expect("valid locale"),
+            ]);
+            bundle.set_use_isolating(false);
+            bundle.add_resource(resource).ok()?;
+            let message = bundle.get_message(id)?.value()?;
+            let mut errs = Vec::new();
+            Some(bundle.format_pattern(message, args, &mut errs).to_string())
+        }
+    }
+}
 
 // A struct to handle localization with optional English fallback
 struct Localizer {
-    primary_bundle: FluentBundle<&'static FluentResource>,
+    primary_bundle: Option<FluentBundle<&'static FluentResource>>,
     fallback_bundle: Option<FluentBundle<&'static FluentResource>>,
+    /// Utility whose compiled English tables back the bundles up
+    embedded_en: Option<String>,
 }
 
 impl Localizer {
     fn new(primary_bundle: FluentBundle<&'static FluentResource>) -> Self {
         Self {
-            primary_bundle,
+            primary_bundle: Some(primary_bundle),
             fallback_bundle: None,
+            embedded_en: None,
         }
+    }
+
+    fn embedded(util: &str) -> Self {
+        Self {
+            primary_bundle: None,
+            fallback_bundle: None,
+            embedded_en: Some(util.to_string()),
+        }
+    }
+
+    fn with_embedded_fallback(mut self, util: &str) -> Self {
+        self.embedded_en = Some(util.to_string());
+        self
     }
 
     fn with_fallback(mut self, fallback_bundle: FluentBundle<&'static FluentResource>) -> Self {
@@ -85,12 +130,11 @@ impl Localizer {
 
     fn format(&self, id: &str, args: Option<&FluentArgs>) -> String {
         // Try primary bundle first
-        if let Some(message) = self.primary_bundle.get_message(id).and_then(|m| m.value()) {
+        if let Some(primary) = &self.primary_bundle
+            && let Some(message) = primary.get_message(id).and_then(|m| m.value())
+        {
             let mut errs = Vec::new();
-            return self
-                .primary_bundle
-                .format_pattern(message, args, &mut errs)
-                .to_string();
+            return primary.format_pattern(message, args, &mut errs).to_string();
         }
 
         // Fall back to English bundle if available
@@ -103,9 +147,20 @@ impl Localizer {
                 .to_string();
         }
 
+        if let Some(util) = &self.embedded_en
+            && let Some(message) = format_embedded_en(util, id, args)
+        {
+            return message;
+        }
+
         // Only now, once nothing common has matched, is it worth parsing the
         // strings that only an error path asks for.
-        if let Some(message) = errors_message(self.primary_bundle.locales.as_slice(), id, args) {
+        let en_us = [LanguageIdentifier::from_str(DEFAULT_LOCALE).expect("valid locale")];
+        let locales = self
+            .primary_bundle
+            .as_ref()
+            .map_or(en_us.as_slice(), |b| b.locales.as_slice());
+        if let Some(message) = errors_message(locales, id, args) {
             return message;
         }
 
@@ -299,25 +354,22 @@ fn init_localization(
     let default_locale = LanguageIdentifier::from_str(DEFAULT_LOCALE)
         .expect("Default locale should always be valid");
 
-    // Try to create a bundle that combines common and utility-specific strings
-    let english_bundle: FluentBundle<&'static FluentResource> =
-        create_bundle(&default_locale, locales_dir, util_name).or_else(|_| {
-            // Fallback to embedded utility-specific and common strings
-            create_english_bundle_from_embedded(&default_locale, util_name)
-        })?;
+    // English from the locales directory, else the compiled English tables
+    let english_bundle = create_bundle(&default_locale, locales_dir, util_name).ok();
+    let english_only = |english: Option<FluentBundle<&'static FluentResource>>| {
+        english.map_or_else(|| Localizer::embedded(util_name), Localizer::new)
+    };
 
     let loc = if locale == &default_locale {
-        // If requesting English, just use English as primary (no fallback needed)
-        Localizer::new(english_bundle)
-    } else {
-        // Try to load the requested locale with common strings
-        if let Ok(primary_bundle) = create_bundle(locale, locales_dir, util_name) {
-            // Successfully loaded requested locale, load English as fallback
-            Localizer::new(primary_bundle).with_fallback(english_bundle)
-        } else {
-            // Failed to load requested locale, just use English as primary
-            Localizer::new(english_bundle)
+        english_only(english_bundle)
+    } else if let Ok(primary_bundle) = create_bundle(locale, locales_dir, util_name) {
+        let loc = Localizer::new(primary_bundle);
+        match english_bundle {
+            Some(english) => loc.with_fallback(english),
+            None => loc.with_embedded_fallback(util_name),
         }
+    } else {
+        english_only(english_bundle)
     };
 
     set_localizer(loc);
@@ -381,6 +433,7 @@ fn cached_resource<E>(
 }
 
 /// Create a bundle from embedded English locale files with common uucore strings
+#[cfg_attr(not(target_os = "wasi"), allow(dead_code))]
 fn create_english_bundle_from_embedded(
     locale: &LanguageIdentifier,
     util_name: &str,
@@ -625,11 +678,21 @@ pub fn setup_localization(p: &str) -> Result<(), LocalizationError> {
 
     // English is embedded at build time, so there is no need to look for
     // the locales directory (a readlink and several stats) or read files
+    #[cfg(target_os = "wasi")]
     let has_embedded_strings = get_embedded_locale(&format!("{p}/{DEFAULT_LOCALE}.ftl")).is_some();
+    #[cfg(not(target_os = "wasi"))]
+    let has_embedded_strings = has_embedded_en(p);
+    #[cfg(target_os = "wasi")]
     if locale == DEFAULT_LOCALE && has_embedded_strings {
         set_localizer(Localizer::new(create_english_bundle_from_embedded(
             &locale, p,
         )?));
+        LOCALIZED_UTIL.with_borrow_mut(|util| *util = Some(p.to_string()));
+        return Ok(());
+    }
+    #[cfg(not(target_os = "wasi"))]
+    if locale == DEFAULT_LOCALE && has_embedded_strings {
+        set_localizer(Localizer::embedded(p));
         LOCALIZED_UTIL.with_borrow_mut(|util| *util = Some(p.to_string()));
         return Ok(());
     }
@@ -666,8 +729,8 @@ pub fn setup_localization(p: &str) -> Result<(), LocalizationError> {
 
         #[cfg(not(target_os = "wasi"))]
         let localizer = {
-            let english_bundle = create_english_bundle_from_embedded(&default_locale, p)?;
-            Localizer::new(english_bundle)
+            let _ = default_locale;
+            Localizer::embedded(p)
         };
 
         set_localizer(localizer);
@@ -1901,5 +1964,59 @@ mod fhs_tests {
             .expect("should find locales via FHS path");
 
         assert_eq!(result, share_dir);
+    }
+}
+
+#[cfg(all(test, not(target_os = "wasi")))]
+mod spike_tests {
+    use super::*;
+
+    /// Every English message must format the same from the compiled tables as
+    /// from a bundle built from the `.ftl` files, as before.
+    #[test]
+    fn compiled_english_matches_fluent_bundles() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let read = |p: PathBuf| fs::read_to_string(p).ok();
+        let uucore = read(root.join("uucore/locales/en-US.ftl")).unwrap();
+        let checksum = read(root.join("uu/checksum_common/locales/en-US.ftl")).unwrap();
+        let mut utils: Vec<String> = fs::read_dir(root.join("uu"))
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|u| root.join("uu").join(u).join("locales/en-US.ftl").exists())
+            .collect();
+        utils.sort();
+        let (mut checked, mut plain_or_fluent) = (0, 0);
+        for util in &utils {
+            let own = read(root.join("uu").join(util).join("locales/en-US.ftl")).unwrap();
+            let mut bundle: FluentBundle<FluentResource> =
+                FluentBundle::new(vec![LanguageIdentifier::from_str("en-US").unwrap()]);
+            bundle.set_use_isolating(false);
+            let mut ids = Vec::new();
+            let mut sources = vec![uucore.clone()];
+            if util.ends_with("sum") && util != "checksum_common" {
+                sources.push(checksum.clone());
+            }
+            sources.push(own);
+            for src in sources {
+                let res = FluentResource::try_new(src).unwrap();
+                for e in res.entries() {
+                    if let fluent_syntax::ast::Entry::Message(m) = e {
+                        ids.push(m.id.name.to_string());
+                    }
+                }
+                bundle.add_resource_overriding(res);
+            }
+            for id in &ids {
+                let Some(m) = bundle.get_message(id).and_then(|m| m.value()) else { continue };
+                let mut errs = Vec::new();
+                let expected = bundle.format_pattern(m, None, &mut errs).to_string();
+                let got = format_embedded_en(util, id, None);
+                assert_eq!(got.as_deref(), Some(expected.as_str()), "{util}: {id}");
+                checked += 1;
+                plain_or_fluent += usize::from(embedded_en_message(util, id).is_some());
+            }
+        }
+        println!("checked {checked} (utility, message) pairs over {} utilities; {plain_or_fluent} found in the utility's own table", utils.len());
+        assert!(checked > 5000);
     }
 }

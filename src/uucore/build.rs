@@ -91,6 +91,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     writeln!(embedded_file, "}}")?;
 
     embedded_file.flush()?;
+    en_messages::generate(&Path::new(&out_dir).join("embedded_messages.rs"))?;
     Ok(())
 }
 
@@ -403,6 +404,12 @@ fn embed_locale_file(
     use std::fs;
 
     if locale_path.exists() || locale_path.is_file() {
+        if locale == "en-US" && component != "uucore-errors" && !is_wasi_target() {
+            // SPIKE: English is compiled into per-component `match` tables instead
+            en_messages::record(component, locale_path);
+            println!("cargo:rerun-if-changed={}", locale_path.display());
+            return Ok(());
+        }
         let content = fs::read_to_string(locale_path)?;
         writeln!(
             embedded_file,
@@ -604,5 +611,152 @@ mod tests {
         let result = for_each_locale(&locales, |_locale| Err("test error".into()));
 
         assert!(result.is_err());
+    }
+}
+
+/// SPIKE: compile English messages into a `match` per component.
+mod en_messages {
+    use fluent_syntax::ast::{Entry, Expression, InlineExpression, Message, Pattern, PatternElement, Resource};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static COMPONENTS: Mutex<Vec<(String, PathBuf)>> = Mutex::new(Vec::new());
+
+    pub fn record(component: &str, path: &Path) {
+        let mut c = COMPONENTS.lock().unwrap();
+        if !c.iter().any(|(name, _)| name == component) {
+            c.push((component.to_string(), path.to_path_buf()));
+        }
+    }
+
+    fn refs_in_pattern<'a>(p: &Pattern<&'a str>, out: &mut BTreeSet<&'a str>) {
+        for e in &p.elements {
+            if let PatternElement::Placeable { expression } = e {
+                refs_in_expression(expression, out);
+            }
+        }
+    }
+    fn refs_in_expression<'a>(e: &Expression<&'a str>, out: &mut BTreeSet<&'a str>) {
+        match e {
+            Expression::Inline(i) => refs_in_inline(i, out),
+            Expression::Select { selector, variants } => {
+                refs_in_inline(selector, out);
+                for v in variants {
+                    refs_in_pattern(&v.value, out);
+                }
+            }
+        }
+    }
+    fn refs_in_inline<'a>(i: &InlineExpression<&'a str>, out: &mut BTreeSet<&'a str>) {
+        match i {
+            InlineExpression::MessageReference { id, .. } => {
+                out.insert(id.name);
+            }
+            InlineExpression::FunctionReference { arguments, .. } => {
+                for a in &arguments.positional {
+                    refs_in_inline(a, out);
+                }
+                for a in &arguments.named {
+                    refs_in_inline(&a.value, out);
+                }
+            }
+            InlineExpression::Placeable { expression } => refs_in_expression(expression, out),
+            _ => {}
+        }
+    }
+
+    fn messages(src: &str) -> BTreeMap<&str, Message<&str>> {
+        let res = fluent_syntax::parser::parse_runtime(src).unwrap_or_else(|(_, e)| panic!("bad .ftl: {e:?}"));
+        res.body
+            .into_iter()
+            .filter_map(|e| match e {
+                Entry::Message(m) => Some((m.id.name, m)),
+                Entry::Term(_) => panic!("spike doesn't support Fluent terms"),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn generate(out: &Path) -> Result<(), Box<dyn std::error::Error>> {
+        let comps = COMPONENTS.lock().unwrap().clone();
+        let sources: BTreeMap<String, String> = comps
+            .iter()
+            .map(|(n, p)| (n.clone(), std::fs::read_to_string(p).unwrap()))
+            .collect();
+        let parsed: BTreeMap<&str, BTreeMap<&str, Message<&str>>> =
+            sources.iter().map(|(n, s)| (n.as_str(), messages(s))).collect();
+
+        let mut f = std::fs::File::create(out)?;
+        writeln!(f, "// Generated at compile time - do not edit")?;
+        writeln!(f, "#[derive(Clone, Copy)]\npub enum EnMsg {{ Plain(&'static str), Fluent(&'static str) }}")?;
+        writeln!(f, "pub fn has_embedded_en(component: &str) -> bool {{ matches!(component, \"\"")?;
+        for n in parsed.keys() {
+            writeln!(f, "    | {n:?}")?;
+        }
+        writeln!(f, ") }}")?;
+        writeln!(f, "#[allow(clippy::too_many_lines)]\npub fn embedded_en_message(component: &str, id: &str) -> Option<EnMsg> {{\n    match component {{")?;
+        for (i, n) in parsed.keys().enumerate() {
+            writeln!(f, "        {n:?} => en_{i}(id),")?;
+        }
+        writeln!(f, "        _ => None,\n    }}\n}}")?;
+
+        for (i, (name, msgs)) in parsed.iter().enumerate() {
+            // Message references resolve like the runtime bundle: component, then checksum_common, then uucore
+            let mut scope: Vec<&BTreeMap<&str, Message<&str>>> = vec![msgs];
+            if name.ends_with("sum") && *name != "checksum_common" {
+                if let Some(c) = parsed.get("checksum_common") {
+                    scope.push(c);
+                }
+            }
+            if *name != "uucore" {
+                if let Some(c) = parsed.get("uucore") {
+                    scope.push(c);
+                }
+            }
+            let find = |id: &str| scope.iter().find_map(|m| m.get(id));
+
+            writeln!(f, "#[allow(clippy::too_many_lines, clippy::match_same_arms)]\nfn en_{i}(id: &str) -> Option<EnMsg> {{\n    match id {{")?;
+            for (id, m) in msgs {
+                let Some(value) = &m.value else { continue };
+                if !m.attributes.is_empty() {
+                    panic!("spike doesn't support attributes ({id})");
+                }
+                let plain = value.elements.iter().all(|e| matches!(e, PatternElement::TextElement { .. }));
+                if plain {
+                    let text: String = value
+                        .elements
+                        .iter()
+                        .map(|e| match e {
+                            PatternElement::TextElement { value } => *value,
+                            PatternElement::Placeable { .. } => unreachable!(),
+                        })
+                        .collect();
+                    writeln!(f, "        {id:?} => Some(EnMsg::Plain({text:?})),")?;
+                } else {
+                    // This message plus everything it references, transitively
+                    let mut todo = vec![*id];
+                    let mut seen = BTreeSet::new();
+                    let mut body = Vec::new();
+                    while let Some(x) = todo.pop() {
+                        if !seen.insert(x) {
+                            continue;
+                        }
+                        let Some(mm) = (if x == *id { Some(m) } else { find(x) }) else { continue };
+                        let mut refs = BTreeSet::new();
+                        if let Some(v) = &mm.value {
+                            refs_in_pattern(v, &mut refs);
+                        }
+                        todo.extend(refs);
+                        body.push(Entry::Message(mm.clone()));
+                    }
+                    let src = fluent_syntax::serializer::serialize(&Resource { body });
+                    writeln!(f, "        {id:?} => Some(EnMsg::Fluent({src:?})),")?;
+                }
+            }
+            writeln!(f, "        _ => None,\n    }}\n}}")?;
+        }
+        Ok(())
     }
 }
