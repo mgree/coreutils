@@ -17,7 +17,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 include!(concat!(env!("OUT_DIR"), "/uutils_map.rs"));
 
 fn matched_utility<T>(name: &str, utils: &UtilityMap<T>) -> Option<&'static str> {
-    if name.ends_with("utils") {
+    if validation::is_multicall_name(name) {
         return None;
     }
     // Prefer stty over tty, and never treat *utils as ls.
@@ -35,6 +35,42 @@ fn utility_from_real<T>(utils: &UtilityMap<T>) -> Option<&'static str> {
     let target = std::env::current_exe().ok()?;
     let name = validation::name(&target)?;
     matched_utility(name, utils)
+}
+
+/// Runs `util` from the sibling multicall binary, if it was built there (see
+/// `MULTICALL_SPLIT` in `GNUmakefile`); returns `None` if it wasn't. On success,
+/// this doesn't return.
+///
+/// The sibling is found next to this binary's real path (`current_exe`), with
+/// [`validation::SPLIT_SIBLING_SUFFIX`] appended to its name, never through
+/// `PATH`: forwarding must not let the environment choose which binary runs.
+#[cfg(unix)]
+fn forward_to_sibling(util: &str, args: impl Iterator<Item = OsString>) -> Option<ExitCode> {
+    use std::os::unix::process::CommandExt as _;
+
+    if !SIBLING_UTILS.contains(&util) {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    let mut sibling_name = exe.file_name()?.to_os_string();
+    sibling_name.push(validation::SPLIT_SIBLING_SUFFIX);
+    let sibling = exe.with_file_name(sibling_name);
+    let err = std::process::Command::new(&sibling)
+        .arg(util)
+        .args(args)
+        .exec();
+    let _ = writeln!(
+        io::stderr(),
+        "coreutils: {}: {}",
+        sibling.display(),
+        strip_errno(&err)
+    );
+    Some(ExitCode::from(126))
+}
+
+#[cfg(not(unix))]
+fn forward_to_sibling(_util: &str, _args: impl Iterator<Item = OsString>) -> Option<ExitCode> {
+    None
 }
 
 fn usage<T>(utils: &UtilityMap<T>, name: &str) {
@@ -74,7 +110,7 @@ fn main() -> ExitCode {
     };
 
     // binary name ends with util name?
-    let is_coreutils = binary_as_util.ends_with("utils");
+    let is_coreutils = validation::is_multicall_name(binary_as_util);
     let util_name = if let Some(util) = matched_utility(binary_as_util, &utils) {
         Some(OsString::from(util))
     } else if is_coreutils
@@ -84,7 +120,10 @@ fn main() -> ExitCode {
             .and_then(|arg| arg.strip_prefix("--coreutils-prog="))
     {
         if !utils.contains_key(util) {
-            return validation::not_found(&OsString::from(util));
+            let util = util.to_owned();
+            args.next();
+            return forward_to_sibling(&util, args)
+                .unwrap_or_else(|| validation::not_found(&OsString::from(util)));
         }
         uucore::set_utility_name(util.to_owned());
         let util = OsString::from(util);
@@ -117,7 +156,14 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
                 let mut out = io::stdout().lock();
-                for util in utils.keys() {
+                let mut names: Vec<&str> = utils
+                    .keys()
+                    .copied()
+                    .chain(SIBLING_UTILS.iter().copied())
+                    .collect();
+                names.sort_unstable();
+                names.dedup();
+                for util in names {
                     if let Err(e) = writeln!(out, "{util}")
                         && e.kind() != io::ErrorKind::BrokenPipe
                     {
@@ -156,6 +202,9 @@ fn main() -> ExitCode {
             // ExitCode only holds a u8; larger codes (Windows) go through exit.
             #[cfg(not(target_os = "wasi"))]
             return u8::try_from(code).map_or_else(|_| exit(code), ExitCode::from);
+        }
+        if let Some(code) = forward_to_sibling(util, args) {
+            return code;
         }
         // GNU coreutils --help string shows help for coreutils
         if util == "-h" || (util.starts_with("--h") && "--help".starts_with(util)) {
