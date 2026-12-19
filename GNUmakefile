@@ -98,9 +98,8 @@ ifeq ($(SELINUX_ENABLED),1)
 	override CARGOFLAGS += --features selinux
 endif
 
-# SELinux support is enabled with CARGOFLAGS="--features selinux".
-# Ignore feat_selinux, which is not a feature of the uu_* packages.
-ifneq (,$(findstring selinux,$(subst _selinux,,$(CARGOFLAGS))))
+# SELinux support is enabled with CARGOFLAGS="--features selinux"
+ifneq (,$(findstring selinux,$(CARGOFLAGS)))
 	PROGS += $(SELINUX_PROGS)
 endif
 

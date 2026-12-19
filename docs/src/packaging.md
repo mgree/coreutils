@@ -37,8 +37,8 @@ on Windows.
 For a more fine-grained selection, you can enable just the features with the
 name of the utils you want to include and disable the default feature set.
 
-Additionally, support for SELinux must be explicitly enabled with the
-`feat_selinux` feature.
+Additionally, support for SELinux must be explicitly enabled with the `selinux`
+feature, and the SELinux-only utilities `chcon` and `runcon` with their own features.
 
 We recommend including all the utilities that a platform supports.
 
